@@ -7,6 +7,8 @@ from scipy.stats import t
 from io import BytesIO
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
+from urllib.request import Request, urlopen
+from time import time_ns
 
 import matplotlib
 
@@ -54,34 +56,151 @@ CSV_URL = (
     "pub?gid=343526742&single=true&output=csv"
 )
 
-refresh_data = st.button("🔄 Refresh data from Google Sheets")
+# The same Final_Data tab through the normal spreadsheet export URL.
+# Used only when the published CSV cannot be loaded or validated.
+DIRECT_CSV_URL = (
+    "https://docs.google.com/spreadsheets/d/"
+    "1IUZmwIkuj8L2STGQUX6NU71RTa9_pq6ijiamnMPwP_c/"
+    "export?format=csv&gid=343526742"
+)
 
-try:
 
-    if refresh_data or "mining_source" not in st.session_state:
+class SourceDataError(ValueError):
+    pass
 
-        st.session_state["mining_source"] = pd.read_csv(CSV_URL)
 
-        st.session_state["source_version"] = (
-            st.session_state.get("source_version", 0) + 1
+def parse_sheet_dates(values):
+    """Parse date strings and Google Sheets serial dates without losing rows."""
+    raw = values.astype("string").str.strip()
+
+    # Google Sheets may return dates as serial day numbers instead of text.
+    # A five- or six-digit number is not an ISO date or a four-digit year.
+    serial_mask = raw.str.fullmatch(r"[0-9]{5,6}(?:\.0+)?", na=False)
+
+    # Parse text dates individually, including mixed ISO and locale formats.
+    parsed = pd.to_datetime(
+        raw.mask(serial_mask),
+        format="mixed",
+        errors="coerce",
+        utc=True
+    ).dt.tz_convert(None).dt.normalize().copy()
+
+    if serial_mask.any():
+        serial = pd.to_numeric(raw[serial_mask], errors="coerce")
+        parsed.loc[serial_mask] = pd.to_datetime(
+            serial.astype(float),
+            unit="D",
+            origin="1899-12-30",
+            errors="coerce"
         )
 
+    return raw, parsed
+
+
+def validate_source(frame):
+    frame = frame.copy()
+    frame.columns = frame.columns.astype(str).str.strip()
+    frame = frame.loc[:, ~frame.columns.str.startswith("Unnamed:")]
+
+    # Empty trailing rows from a published spreadsheet are not observations.
+    frame = frame.replace(r"^\s*$", np.nan, regex=True).dropna(how="all")
+
+    if frame.empty or "Date" not in frame.columns:
+        raise SourceDataError("Dataset is empty or Date column is missing.")
+
+    raw_dates, parsed_dates = parse_sheet_dates(frame["Date"])
+    invalid = parsed_dates.isna()
+
+    if invalid.any():
+        examples = [
+            f"sheet row {int(idx) + 2}: {value!r}"
+            for idx, value in raw_dates[invalid].head(8).items()
+        ]
+        raise SourceDataError(
+            f"Invalid dates: {int(invalid.sum())} of {len(frame)} rows. "
+            + "; ".join(examples)
+        )
+
+    frame["Date"] = parsed_dates
+
+    if frame["Date"].duplicated().any():
+        raise SourceDataError("Duplicate dates found in the dataset.")
+
+    mine_names = [c for c in frame.columns if c not in ["Date", "Total Output"]]
+    if not mine_names:
+        raise SourceDataError("No mines found in the dataset.")
+
+    # Convert nullable string columns to regular numeric columns for NumPy.
+    frame[mine_names] = frame[mine_names].apply(
+        lambda column: pd.to_numeric(column, errors="coerce").astype(float)
+    ).replace([np.inf, -np.inf], np.nan)
+
+    return frame.sort_values("Date").reset_index(drop=True)
+
+
+def load_mining_source():
+    errors = []
+
+    for label, url in [
+        ("Published CSV", CSV_URL),
+        ("Direct CSV export", DIRECT_CSV_URL),
+    ]:
+        try:
+            # Avoid reusing a cached response during a manual refresh.
+            request = Request(
+                f"{url}&_refresh={time_ns()}",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Pragma": "no-cache",
+                    "User-Agent": "Mozilla/5.0"
+                }
+            )
+            with urlopen(request, timeout=15) as response:
+                content = response.read()
+            if content.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+                raise SourceDataError("Google returned HTML instead of CSV.")
+
+            frame = pd.read_csv(BytesIO(content), dtype="string", encoding="utf-8-sig")
+            return validate_source(frame), label
+
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+
+    raise SourceDataError(" | ".join(errors))
+
+
+refresh_data = st.button("🔄 Refresh data from Google Sheets")
+
+# Only store validated snapshots. A failed refresh must not destroy good data.
+if refresh_data or "validated_mining_source" not in st.session_state:
+    try:
+        loaded_frame, source_label = load_mining_source()
+        st.session_state["validated_mining_source"] = loaded_frame
+        st.session_state["source_label"] = source_label
+        st.session_state.pop("source_refresh_error", None)
+        st.session_state["source_version"] = st.session_state.get("source_version", 0) + 1
         st.session_state.pop("pdf_report", None)
+        st.session_state["loaded_at"] = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+    except Exception as exc:
+        if "validated_mining_source" not in st.session_state:
+            st.error("Could not load valid mining data. Check Final_Data and refresh again.")
+            st.write(str(exc))
+            st.caption(f"Pandas version: {pd.__version__}")
+            st.stop()
+        else:
+            st.session_state["source_refresh_error"] = str(exc)
 
-        st.session_state["loaded_at"] = datetime.now(
-            timezone.utc
-        ).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-    df = st.session_state["mining_source"].copy()
-
-except Exception as e:
-
-    st.error(f"Failed to load Google Sheets data: {e}")
-    st.stop()
+if "source_refresh_error" in st.session_state:
+    st.warning("Refresh failed. Showing the last successfully validated dataset.")
+    with st.expander("Refresh error details"):
+        st.write(st.session_state["source_refresh_error"])
+        st.caption(f"Pandas version: {pd.__version__}")
 
 st.caption(
-    f"Last data refresh: "
-    f"{st.session_state.get('loaded_at', 'Unknown')}"
+    f"Last successful data refresh: {st.session_state.get('loaded_at', 'Unknown')}"
+    f" | {st.session_state.get('source_label', 'Google Sheets')}"
 )
 
 
@@ -89,58 +208,13 @@ st.caption(
 # 3. DATA VALIDATION AND CLEANING
 # ==========================================
 
-df = df.dropna(how="all")
-
-df = df.loc[
-    :,
-    ~df.columns.astype(str).str.startswith("Unnamed:")
-]
-
-df.columns = df.columns.str.strip()
-
-if df.empty or "Date" not in df.columns:
-
-    st.error("Dataset is empty or Date column is missing.")
-    st.stop()
-
-df["Date"] = pd.to_datetime(
-    df["Date"],
-    errors="coerce"
-)
-
-if df["Date"].isna().any():
-
-    st.error("Invalid dates found in the dataset.")
-    st.stop()
-
-if df["Date"].duplicated().any():
-
-    st.error("Duplicate dates found in the dataset.")
-    st.stop()
-
-mines = [
-    col for col in df.columns
-    if col not in ["Date", "Total Output"]
-]
-
-if not mines:
-
-    st.error("No mines found in the dataset.")
-    st.stop()
-
-df[mines] = df[mines].apply(
-    pd.to_numeric,
-    errors="coerce"
-)
-
-df[mines] = df[mines].replace(
-    [np.inf, -np.inf],
-    np.nan
-)
+# Data has already been validated before being saved in session state.
+df = st.session_state["validated_mining_source"].copy()
+mines = [col for col in df.columns if col not in ["Date", "Total Output"]]
 
 if df[mines].isna().any().any():
 
-    st.warning("Some production values are missing or invalid.")
+    st.warning("Some production values are missing or invalid. Total production excludes days with incomplete mine data.")
 
     missing_values = df[mines].isna().sum()
 
