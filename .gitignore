@@ -1,0 +1,8 @@
+.venv/
+.vscode/
+__pycache__/
+*.pyc
+.env
+app_backup.py
+*.pdf
+*.patch
